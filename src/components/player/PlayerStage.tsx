@@ -216,10 +216,11 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
   const [isPlaying, setIsPlaying] = useState(true);
   const [fallbackMutedState, setFallbackMutedState] = useState(false);
   const [fallbackVolumeState, setFallbackVolumeState] = useState(0.85);
-  const [hudVisible, setHudVisible] = useState(true);
   const [hudHovered, setHudHovered] = useState(false);
   const [localFullscreenState, setLocalFullscreenState] = useState(false);
   const hudHideTimerRef = useRef<number | null>(null);
+  const lastPointerCoordsRef = useRef<{ x: number; y: number } | null>(null);
+  const fullscreenTransitionGuardUntilRef = useRef<number>(0);
 
   const effectiveFullscreen = isStageFullscreen ?? localFullscreenState;
   const setStageFullscreenValue = (next: boolean) => {
@@ -267,6 +268,18 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
 
   const activeUrl = overrideStreamUrl ?? channel.streamUrl;
   const activeSessionId = sessionKey ?? `${activeUrl}::${timeshiftProgram?.id ?? 'live'}`;
+  const hudScopeKey = `${activeSessionId}::fs:${effectiveFullscreen ? '1' : '0'}`;
+  const [hudVisibility, setHudVisibility] = useState<{
+    scopeKey: string;
+    visible: boolean;
+  }>(() => ({
+    scopeKey: hudScopeKey,
+    visible: !(effectiveFullscreen && !isAndroidTv),
+  }));
+  const hudVisible =
+    hudVisibility.scopeKey === hudScopeKey
+      ? hudVisibility.visible
+      : !(effectiveFullscreen && !isAndroidTv);
 
   const isOnDemandVod = Boolean(overrideStreamUrl && !timeshiftProgram);
   const isSeekable = Boolean(overrideStreamUrl || timeshiftProgram);
@@ -465,28 +478,67 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
     video.volume = volume;
   }, [isMuted, volume, activeUrl]);
 
+  const hideHudImmediately = (targetScopeKey = hudScopeKey) => {
+    if (hudHideTimerRef.current !== null) {
+      window.clearTimeout(hudHideTimerRef.current);
+      hudHideTimerRef.current = null;
+    }
+    setHudVisibility({ scopeKey: targetScopeKey, visible: false });
+    setHudHovered(false);
+  };
+
   const revealHud = () => {
-    setHudVisible(true);
+    const scopeAtWake = hudScopeKey;
+    setHudVisibility({ scopeKey: scopeAtWake, visible: true });
     if (hudHideTimerRef.current !== null) {
       window.clearTimeout(hudHideTimerRef.current);
     }
     if (autoHideHudMode) {
+      const idleMs = effectiveFullscreen ? 2400 : 3400;
       hudHideTimerRef.current = window.setTimeout(() => {
-        setHudVisible(false);
-      }, 3400);
+        setHudVisibility({ scopeKey: scopeAtWake, visible: false });
+      }, idleMs);
     }
   };
 
+  const handleStagePointerMove = (e: React.PointerEvent<HTMLElement>) => {
+    // Ignore synthetic pointermove events fired by WebKit/macOS when resizing into fullscreen
+    if (
+      effectiveFullscreen &&
+      performance.now() < fullscreenTransitionGuardUntilRef.current
+    ) {
+      lastPointerCoordsRef.current = { x: e.clientX, y: e.clientY };
+      return;
+    }
+    const prev = lastPointerCoordsRef.current;
+    lastPointerCoordsRef.current = { x: e.clientX, y: e.clientY };
+    if (
+      e.pointerType === 'mouse' &&
+      prev !== null &&
+      Math.hypot(e.clientX - prev.x, e.clientY - prev.y) < 2
+    ) {
+      return;
+    }
+    revealHud();
+  };
+
+  // Guard against synthetic WebKit resize pointermove events right as fullscreen activates,
+  // and schedule windowed auto-hide timer when switching channels outside fullscreen.
   useEffect(() => {
-    if (!autoHideHudMode) return;
-    setHudVisible(true);
     if (hudHideTimerRef.current !== null) {
       window.clearTimeout(hudHideTimerRef.current);
+      hudHideTimerRef.current = null;
     }
+    if (effectiveFullscreen && !isAndroidTv) {
+      fullscreenTransitionGuardUntilRef.current = performance.now() + 450;
+      return;
+    }
+    if (!autoHideHudMode) return;
+    const scopeAtEffect = hudScopeKey;
     hudHideTimerRef.current = window.setTimeout(() => {
-      setHudVisible(false);
+      setHudVisibility({ scopeKey: scopeAtEffect, visible: false });
     }, 3400);
-  }, [activeSessionId, autoHideHudMode]);
+  }, [hudScopeKey, autoHideHudMode, effectiveFullscreen, isAndroidTv]);
 
   useEffect(() => {
     const onTvWakeHud = () => {
@@ -869,8 +921,9 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
       return;
     }
 
+    fullscreenTransitionGuardUntilRef.current = performance.now() + 450;
+    hideHudImmediately();
     setStageFullscreenValue(true);
-    revealHud();
     await enterLumaFullscreen(container);
   };
 
@@ -1037,15 +1090,18 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
   const showSynthVisual = telemetry.state === 'synth-fallback';
   const showTuningIndicator =
     isPlaying && (telemetry.state === 'connecting' || telemetry.state === 'buffering');
-  const showChrome =
-    !autoHideHudMode ||
-    tvControlsOpen ||
-    hudVisible ||
-    hudHovered ||
-    !isPlaying ||
-    showQualityMenu ||
-    showCastMenu ||
-    isRecording;
+  const showChrome = effectiveFullscreen
+    ? Boolean(tvControlsOpen || hudVisible || showQualityMenu || showCastMenu)
+    : Boolean(
+        !autoHideHudMode ||
+          tvControlsOpen ||
+          hudVisible ||
+          hudHovered ||
+          !isPlaying ||
+          showQualityMenu ||
+          showCastMenu ||
+          isRecording
+      );
 
   const runNetworkCastScan = async () => {
     setIsScanningCast(true);
@@ -1205,7 +1261,7 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
     <section
       ref={stageRef}
       id="luma-player-stage"
-      onPointerMove={revealHud}
+      onPointerMove={handleStagePointerMove}
       onTouchStart={(e) => {
         revealHud();
         handleTouchStart(e);
@@ -1215,6 +1271,8 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
       onDragLeave={handleStageDragLeave}
       onDrop={handleStageDrop}
       className={`@container relative overflow-hidden transition-all duration-300 ${
+        effectiveFullscreen && !showChrome ? 'cursor-none' : ''
+      } ${
         effectiveFullscreen
           ? '!m-0 h-full w-full max-h-none flex-1 rounded-none bg-black'
           : layoutVariant === 'cinema'
@@ -1298,7 +1356,7 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
           onClick={() => {
             if (autoHideHudMode) {
               if (hudVisible && !showQualityMenu && !showCastMenu) {
-                setHudVisible(false);
+                hideHudImmediately();
               } else {
                 revealHud();
               }
@@ -1306,7 +1364,9 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
               revealHud();
             }
           }}
-          className={`relative z-10 h-full w-full cursor-pointer opacity-100 ${
+          className={`relative z-10 h-full w-full opacity-100 ${
+            effectiveFullscreen && !showChrome ? 'cursor-none' : 'cursor-pointer'
+          } ${
             aspectMode === 'cover'
               ? 'object-cover'
               : aspectMode === '21:9'
@@ -1351,8 +1411,11 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
 
         {/* Decluttered Top-Left Stream Status */}
         <div
+          id="luma-player-top-status"
           className={`absolute top-3.5 left-4 z-20 flex flex-wrap items-center gap-2 transition-opacity duration-300 ${
-            showChrome || effectiveMuted ? 'opacity-100' : 'pointer-events-none opacity-0'
+            (effectiveFullscreen ? showChrome : showChrome || effectiveMuted)
+              ? 'opacity-100'
+              : 'pointer-events-none opacity-0'
           }`}
         >
           <span
@@ -1471,9 +1534,12 @@ export const PlayerStage: React.FC<PlayerStageProps> = ({
           )}
         </div>
 
-        {/* Bottom HUD (Auto-hides cleanly in Cinema Live TV mode when pointer is idle) */}
+        {/* Bottom HUD (Auto-hides cleanly in Cinema Live TV & True Fullscreen mode when pointer is idle) */}
         <div
-          onMouseEnter={() => setHudHovered(true)}
+          id="luma-player-bottom-hud"
+          onMouseEnter={() => {
+            if (!effectiveFullscreen) setHudHovered(true);
+          }}
           onMouseLeave={() => setHudHovered(false)}
           className={`transition-all duration-300 ${
             showChrome

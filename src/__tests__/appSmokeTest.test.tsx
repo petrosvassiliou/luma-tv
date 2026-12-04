@@ -1132,6 +1132,7 @@ describe('Luma TV End-to-End UI & Button Smoke Test', () => {
     // Simulate a polluted legacy `luma.design.v1 = 'm3-expressive'` previously pushed from Android TV Cloud Sync
     localStorage.setItem('luma.design.v1', 'm3-expressive');
 
+    let simulatedMacNativeFs = false;
     const tauriWin = window as unknown as {
       __TAURI_INTERNALS__?: {
         invoke: (cmd: string) => Promise<unknown>;
@@ -1139,7 +1140,7 @@ describe('Luma TV End-to-End UI & Button Smoke Test', () => {
     };
     tauriWin.__TAURI_INTERNALS__ = {
       invoke: async (cmd: string) => {
-        if (cmd === 'plugin:window|is_fullscreen') return false;
+        if (cmd === 'plugin:window|is_fullscreen') return simulatedMacNativeFs;
         return null;
       },
     };
@@ -1157,7 +1158,61 @@ describe('Luma TV End-to-End UI & Button Smoke Test', () => {
       expect(host.firstElementChild?.getAttribute('data-design')).toBe('liquid-glass');
       expect(host.querySelector('#luma-macos-traffic-light-spacer')).not.toBeNull();
 
-      // 2. Even if user manually switches to Material 3 Expressive in Settings on macOS,
+      // 2. Entering macOS Fullscreen (even while hovering the bottom bar or via macOS green traffic-light button)
+      // MUST immediately hide the Now Playing bottom bar & cursor until the user genuinely moves the mouse!
+      const bottomHud = host.querySelector('#luma-player-bottom-hud') as HTMLElement | null;
+      expect(bottomHud).not.toBeNull();
+      act(() => {
+        bottomHud!.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+      });
+      simulatedMacNativeFs = true;
+      await act(async () => {
+        window.dispatchEvent(new Event('resize'));
+        await new Promise((r) => setTimeout(r, 25));
+      });
+
+      expect(host.querySelector('#luma-custom-titlebar')).toBeNull();
+      expect(host.querySelector('#luma-sidebar')).toBeNull();
+      expect(bottomHud!.className).toContain('opacity-0');
+      expect(host.querySelector('#luma-player-stage')?.className).toContain('cursor-none');
+
+      // After the 450ms resize transition guard, real mouse movement reveals the Now Playing bar
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 480));
+      });
+      const stageEl = host.querySelector('#luma-player-stage') as HTMLElement;
+      act(() => {
+        const move1 = new Event('pointermove', { bubbles: true }) as Event & {
+          clientX: number;
+          clientY: number;
+          pointerType: string;
+        };
+        move1.clientX = 120;
+        move1.clientY = 200;
+        move1.pointerType = 'mouse';
+        stageEl.dispatchEvent(move1);
+
+        const move2 = new Event('pointermove', { bubbles: true }) as Event & {
+          clientX: number;
+          clientY: number;
+          pointerType: string;
+        };
+        move2.clientX = 180;
+        move2.clientY = 240;
+        move2.pointerType = 'mouse';
+        stageEl.dispatchEvent(move2);
+      });
+      expect(bottomHud!.className).toContain('opacity-100');
+
+      // Exit simulated macOS native fullscreen -> window chrome restores cleanly
+      simulatedMacNativeFs = false;
+      await act(async () => {
+        window.dispatchEvent(new Event('resize'));
+        await new Promise((r) => setTimeout(r, 25));
+      });
+      expect(host.querySelector('#luma-custom-titlebar')).not.toBeNull();
+
+      // 3. Even if user manually switches to Material 3 Expressive in Settings on macOS,
       // the native traffic-light spacer MUST remain present so red/yellow/green buttons never overlap!
       clickEl(host.querySelector('#nav-settings'), '#nav-settings');
       const m3Btn = Array.from(host.querySelectorAll('main button')).find((b) =>

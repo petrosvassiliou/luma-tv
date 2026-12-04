@@ -3821,8 +3821,12 @@ export function App() {
     await enterLumaFullscreen(stageEl ?? document.documentElement);
   }, [stageFullscreen]);
 
-  // Keep stageFullscreen synchronized with DOM fullscreenchange & Android/Googlebook Back exits
+  // Keep stageFullscreen synchronized with DOM fullscreenchange, macOS Tauri native green
+  // traffic-light fullscreen (`plugin:window|is_fullscreen`), & Android/Googlebook Back exits
+  const lastKnownTauriWinFsRef = useRef(false);
   useEffect(() => {
+    let cancelled = false;
+
     const onDomFsChange = () => {
       const domEl = getNativeDomFullscreenElement();
       if (domEl) {
@@ -3840,13 +3844,42 @@ export function App() {
       }
     };
 
+    const syncTauriNativeWindowFullscreen = () => {
+      const tauriInvoke = (
+        window as unknown as {
+          __TAURI_INTERNALS__?: {
+            invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+          };
+        }
+      ).__TAURI_INTERNALS__?.invoke;
+      if (!tauriInvoke) return;
+
+      tauriInvoke<boolean>('plugin:window|is_fullscreen', { label: 'main' })
+        .then((winFs) => {
+          if (cancelled) return;
+          const nextFs = Boolean(winFs);
+          const prevFs = lastKnownTauriWinFsRef.current;
+          lastKnownTauriWinFsRef.current = nextFs;
+          if (nextFs && !prevFs) {
+            setStageFullscreen(true);
+          } else if (!nextFs && prevFs && !getNativeDomFullscreenElement()) {
+            setStageFullscreen(false);
+          }
+        })
+        .catch(() => undefined);
+    };
+
+    syncTauriNativeWindowFullscreen();
     document.addEventListener('fullscreenchange', onDomFsChange);
     document.addEventListener('webkitfullscreenchange', onDomFsChange);
     window.addEventListener('luma-native-fullscreen-change', onAndroidFsChange);
+    window.addEventListener('resize', syncTauriNativeWindowFullscreen);
     return () => {
+      cancelled = true;
       document.removeEventListener('fullscreenchange', onDomFsChange);
       document.removeEventListener('webkitfullscreenchange', onDomFsChange);
       window.removeEventListener('luma-native-fullscreen-change', onAndroidFsChange);
+      window.removeEventListener('resize', syncTauriNativeWindowFullscreen);
     };
   }, []);
 

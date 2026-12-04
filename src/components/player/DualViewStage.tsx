@@ -278,12 +278,19 @@ export const DualViewStage: React.FC<DualViewStageProps> = ({
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const hudTimerRef = useRef<number | null>(null);
+  const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
+  const fsGuardUntilRef = useRef<number>(0);
 
   const [orientation, setOrientation] = useState<DualViewOrientation>('side-by-side');
   const [fitMode, setFitMode] = useState<'contain' | 'cover'>('contain');
   const [splitPct, setSplitPct] = useState<number>(50);
   const [isDraggingSplit, setIsDraggingSplit] = useState<boolean>(false);
-  const [hudAwake, setHudAwake] = useState<boolean>(true);
+  const [hudState, setHudState] = useState<{ fs: boolean; awake: boolean }>(() => ({
+    fs: Boolean(isStageFullscreen),
+    awake: !isStageFullscreen,
+  }));
+  const hudAwake =
+    hudState.fs === Boolean(isStageFullscreen) ? hudState.awake : !isStageFullscreen;
   const [hudHovered, setHudHovered] = useState<boolean>(false);
 
   const [pickerSlot, setPickerSlot] = useState<0 | 1 | null>(null);
@@ -291,25 +298,54 @@ export const DualViewStage: React.FC<DualViewStageProps> = ({
   const [pickerQuery, setPickerQuery] = useState<string>('');
 
   const wakeHud = useCallback(() => {
-    setHudAwake(true);
+    const fsNow = Boolean(isStageFullscreen);
+    setHudState({ fs: fsNow, awake: true });
     if (hudTimerRef.current !== null) {
       window.clearTimeout(hudTimerRef.current);
     }
     hudTimerRef.current = window.setTimeout(() => {
-      setHudAwake(false);
+      setHudState({ fs: fsNow, awake: false });
     }, 2400);
-  }, []);
+  }, [isStageFullscreen]);
+
+  const handleStagePointerMove = useCallback(
+    (e: React.PointerEvent<HTMLElement>) => {
+      if (isStageFullscreen && performance.now() < fsGuardUntilRef.current) {
+        lastPointerRef.current = { x: e.clientX, y: e.clientY };
+        return;
+      }
+      const prev = lastPointerRef.current;
+      lastPointerRef.current = { x: e.clientX, y: e.clientY };
+      if (
+        e.pointerType === 'mouse' &&
+        prev !== null &&
+        Math.hypot(e.clientX - prev.x, e.clientY - prev.y) < 2
+      ) {
+        return;
+      }
+      wakeHud();
+    },
+    [isStageFullscreen, wakeHud]
+  );
 
   useEffect(() => {
+    if (hudTimerRef.current !== null) {
+      window.clearTimeout(hudTimerRef.current);
+      hudTimerRef.current = null;
+    }
+    if (isStageFullscreen) {
+      fsGuardUntilRef.current = performance.now() + 450;
+      return;
+    }
     hudTimerRef.current = window.setTimeout(() => {
-      setHudAwake(false);
+      setHudState({ fs: false, awake: false });
     }, 2400);
     return () => {
       if (hudTimerRef.current !== null) {
         window.clearTimeout(hudTimerRef.current);
       }
     };
-  }, []);
+  }, [isStageFullscreen]);
 
   // Draggable split divider (supports mouse, Chromebook trackpad, and touch)
   useEffect(() => {
@@ -376,10 +412,12 @@ export const DualViewStage: React.FC<DualViewStageProps> = ({
       await exitLumaFullscreen();
       return;
     }
+    fsGuardUntilRef.current = performance.now() + 450;
+    setHudState({ fs: true, awake: false });
+    setHudHovered(false);
     onChangeStageFullscreen(true);
-    wakeHud();
     await enterLumaFullscreen(containerRef.current);
-  }, [isStageFullscreen, onChangeStageFullscreen, wakeHud]);
+  }, [isStageFullscreen, onChangeStageFullscreen]);
 
   const pickerPool = useMemo(() => {
     const specialPool =
@@ -409,7 +447,9 @@ export const DualViewStage: React.FC<DualViewStageProps> = ({
     pickerQuery,
   ]);
 
-  const hudVisible = hudAwake || hudHovered || pickerSlot !== null || isDraggingSplit;
+  const hudVisible = isStageFullscreen
+    ? Boolean(hudAwake || pickerSlot !== null || isDraggingSplit)
+    : Boolean(hudAwake || hudHovered || pickerSlot !== null || isDraggingSplit);
 
   if (!leftChannel || !rightChannel) {
     return (
@@ -425,11 +465,11 @@ export const DualViewStage: React.FC<DualViewStageProps> = ({
     <section
       ref={containerRef}
       id="luma-player-stage"
-      onPointerMove={wakeHud}
+      onPointerMove={handleStagePointerMove}
       onTouchStart={wakeHud}
       className={`relative flex h-full w-full flex-1 overflow-hidden bg-black ${
-        isSideBySide ? 'flex-row' : 'flex-col'
-      }`}
+        isStageFullscreen && !hudVisible ? 'cursor-none' : ''
+      } ${isSideBySide ? 'flex-row' : 'flex-col'}`}
     >
       {/* Stream 1 */}
       <DualChannelPane
